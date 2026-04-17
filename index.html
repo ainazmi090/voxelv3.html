@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voxel Builder 3D v3</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #111; touch-action: none; }
+        #canvas3d { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        #canvasTracking { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 2; pointer-events: none; }
+        #video { display: none; }
+        #ui { position: absolute; top: 15px; left: 15px; color: white; z-index: 10; font-family: sans-serif; pointer-events: none; background: rgba(0,0,0,0.5); padding: 10px; border-radius: 8px; line-height: 1.5; font-size: 14px;}
+    </style>
+</head>
+<body>
+    <div id="ui">Tunggu sebentar ya</div>
+    <video id="video" autoplay playsinline></video>
+    
+    <canvas id="canvas3d"></canvas>
+    <canvas id="canvasTracking"></canvas>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+
+    <script>
+        // === 1. SETUP DUNIA 3D ===
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(5, 8, 15);
+
+        const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('canvas3d'), alpha: true, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true; 
+        controls.dampingFactor = 0.05;
+
+        // Lantai Grid
+        const gridHelper = new THREE.GridHelper(20, 20);
+        scene.add(gridHelper);
+
+        // Lantai Gaib (Biar lasernya bisa nabrak lantai)
+        const planeGeo = new THREE.PlaneGeometry(20, 20);
+        planeGeo.rotateX(-Math.PI / 2);
+        const plane = new THREE.Mesh(planeGeo, new THREE.MeshBasicMaterial({visible: false}));
+        scene.add(plane);
+
+        const light = new THREE.DirectionalLight(0xffffff, 1);
+        light.position.set(5, 10, 5);
+        scene.add(light);
+        scene.add(new THREE.AmbientLight(0x606060));
+
+        // Array buat nyimpen semua objek yang bisa ditabrak laser (Lantai + Blok)
+        const interactableObjects = [plane];
+
+        const geometry = new THREE.BoxGeometry(1, 1, 1);
+        const material = new THREE.MeshLambertMaterial({ color: 0x00ff00 }); 
+        const edges = new THREE.EdgesGeometry(geometry); 
+        const lineMaterial = new THREE.LineBasicMaterial({ color: 0x004400, linewidth: 2 }); 
+
+        // Kursor transparan bentuk kotak biar kamu tau bloknya bakal ditaruh di mana!
+        const rollOverGeo = new THREE.BoxGeometry(1, 1, 1);
+        const rollOverMat = new THREE.MeshBasicMaterial({ color: 0xff0000, opacity: 0.5, transparent: true });
+        const rollOverMesh = new THREE.Mesh(rollOverGeo, rollOverMat);
+        scene.add(rollOverMesh);
+
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        function render() {
+            controls.update(); 
+            renderer.render(scene, camera);
+            requestAnimationFrame(render);
+        }
+        render();
+
+        // === 2. SETUP AI TANGAN ===
+        const videoElement = document.getElementById('video');
+        const canvasElement = document.getElementById('canvasTracking');
+        const canvasCtx = canvasElement.getContext('2d');
+        
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        let lastPlaceTime = 0;
+
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults((results) => {
+            document.getElementById('ui').innerHTML = "AI Aktif!<br>- Arahkan jari ke grid/blok<br>- Kotak merah = Posisi blok<br>- Cubit untuk bangun blok";
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 4});
+                drawLandmarks(canvasCtx, landmarks, {color: '#00FF00', lineWidth: 2, radius: 4});
+
+                const thumb = landmarks[4];
+                const index = landmarks[8];
+                const dist = Math.sqrt(Math.pow(thumb.x - index.x, 2) + Math.pow(thumb.y - index.y, 2));
+                
+                // Ubah posisi jari ke sistem koordinat layar (Laser Pointing)
+                mouse.x = (index.x * 2) - 1;
+                mouse.y = -(index.y * 2) + 1;
+
+                // Tembakin laser dari layar ke dunia 3D
+                raycaster.setFromCamera(mouse, camera);
+                const intersects = raycaster.intersectObjects(interactableObjects, false);
+
+                if (intersects.length > 0) {
+                    const intersect = intersects[0];
+                    
+                    // Hitung posisi kotak merah pas di atas permukaan yang ditabrak
+                    const voxelPosition = new THREE.Vector3().copy(intersect.point).add(intersect.face.normal);
+                    
+                    // Bikin posisinya nge-snap (nempel) ke grid terdekat
+                    voxelPosition.set(
+                        Math.floor(voxelPosition.x) + 0.5,
+                        Math.floor(voxelPosition.y) + 0.5,
+                        Math.floor(voxelPosition.z) + 0.5
+                    );
+                    
+                    // Pindahin kotak merah kursor ke titik itu
+                    rollOverMesh.position.copy(voxelPosition);
+
+                    const now = Date.now();
+                    // Kalau dicubit, bangun blok benerannya!
+                    if (dist < 0.05 && (now - lastPlaceTime > 500)) {
+                        const voxel = new THREE.Mesh(geometry, material);
+                        const line = new THREE.LineSegments(edges, lineMaterial);
+                        voxel.add(line); 
+                        
+                        voxel.position.copy(voxelPosition);
+                        scene.add(voxel);
+                        
+                        // Daftarin blok baru ini biar bisa ditumpukin blok lagi nanti!
+                        interactableObjects.push(voxel); 
+                        
+                        lastPlaceTime = now;
+                    }
+                }
+            }
+            canvasCtx.restore();
+        });
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640,
+            height: 480,
+            facingMode: "user" 
+        });
+        cameraUtils.start();
+    </script>
+</body>
+</html>
+
